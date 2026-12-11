@@ -1,0 +1,110 @@
+name: Build and Release Pterodactyl Extension
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Pterodactyl Panel SDK
+        uses: actions/checkout@v4
+        with:
+          repository: pterodactyl/panel
+          ref: 2.0-develop
+          path: panel
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout extension
+        uses: actions/checkout@v4
+        with:
+          path: panel/extensions/ptrodactyl-plugin-installer
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: zip, mbstring
+
+      - name: Prepare Pterodactyl SDK
+        working-directory: panel
+        run: |
+          npm ci --no-audit --no-fund
+          npm run sdk:generate --if-present
+
+      - name: Install extension dependencies
+        working-directory: panel/extensions/ptrodactyl-plugin-installer
+        run: npm install --no-audit --no-fund
+
+      - name: Validate PHP syntax
+        working-directory: panel/extensions/ptrodactyl-plugin-installer
+        run: find src routes -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Build extension frontend
+        working-directory: panel/extensions/ptrodactyl-plugin-installer
+        run: npm run build
+
+      - name: Package Pterodactyl extension
+        id: package
+        working-directory: panel/extensions/ptrodactyl-plugin-installer
+        run: |
+          EXT_ID=$(node -p "JSON.parse(require('fs').readFileSync('extension.json', 'utf8')).id")
+          EXT_NAME=$(node -p "JSON.parse(require('fs').readFileSync('extension.json', 'utf8')).name")
+          EXT_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('extension.json', 'utf8')).version")
+
+          TAG="v${EXT_VERSION}"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            TAG="v${EXT_VERSION}-${GITHUB_RUN_NUMBER}"
+          fi
+
+          ARTIFACT_NAME="${EXT_ID}-${TAG}.pteroext"
+          STAGE_DIR="${RUNNER_TEMP}/pteroext-stage"
+          ARTIFACT_DIR="${RUNNER_TEMP}/pteroext-artifacts"
+
+          rm -rf "$STAGE_DIR" "$ARTIFACT_DIR"
+          mkdir -p "$STAGE_DIR" "$ARTIFACT_DIR"
+
+          cp extension.json package.json "$STAGE_DIR/"
+          [ -f README.md ] && cp README.md "$STAGE_DIR/"
+          [ -f LICENSE ] && cp LICENSE "$STAGE_DIR/"
+
+          for dir in dist routes src database resources config; do
+            [ -d "$dir" ] && cp -R "$dir" "$STAGE_DIR/"
+          done
+          rm -rf "$STAGE_DIR/src/client"
+
+          test -f "$STAGE_DIR/extension.json"
+          test -f "$STAGE_DIR/dist/client.js"
+
+          (cd "$STAGE_DIR" && zip -r "${ARTIFACT_DIR}/${ARTIFACT_NAME}" .)
+
+          echo "id=${EXT_ID}" >> "$GITHUB_OUTPUT"
+          echo "name=${EXT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${EXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "artifact=${ARTIFACT_DIR}/${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.tag }}
+          name: ${{ steps.package.outputs.name }} ${{ steps.package.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: ${{ steps.package.outputs.artifact }}
